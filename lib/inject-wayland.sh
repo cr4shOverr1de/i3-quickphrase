@@ -31,6 +31,19 @@ INJECT_BACKEND="wayland"
 
 QP_MOD_SETTLE="${I3_QUICKPHRASE_MOD_SETTLE:-0.25}"
 
+# Wayland-scoped speed defaults (v0.2.1). This backend's measured values
+# live HERE so the X11 backend's proven timing is never re-litigated.
+# bin resolves: env I3_QUICKPHRASE_SPACE_SETTLE > QP_DEFAULT_SPACE_SETTLE > 0.1
+QP_DEFAULT_SPACE_SETTLE="0"
+
+# Per-character delay handed to `wtype -d` (ms). The X11 backend keeps its
+# hardcoded 12 ms; here it is env-tunable and its default is set by the
+# measured speed ladder (see CHANGELOG 0.2.1).
+QP_CHAR_DELAY="${I3_QUICKPHRASE_CHAR_DELAY:-0}"
+if ! [[ "$QP_CHAR_DELAY" =~ ^[0-9]+$ ]]; then
+  die "invalid I3_QUICKPHRASE_CHAR_DELAY: $QP_CHAR_DELAY (integer milliseconds)"
+fi
+
 # Focused-window class via hyprctl. The sed pattern is line-anchored so
 # "initialClass" in the same JSON blob cannot shadow "class". Returns
 # nothing when hyprctl is unavailable (sway etc. — allowlist unusable).
@@ -67,9 +80,14 @@ inject_prepare() {
 }
 
 # Non-space runs: stdin-fed (`wtype -`) so the byte-literal / no-argv-leak
-# invariant holds per-run; -d 12 mirrors the X11 backend's 12 ms/char.
+# invariant holds per-run. Delay is env-tunable (v0.2.1) — see QP_CHAR_DELAY.
+# wtype 0.4 rejects `-d 0` ("Invalid sleep time", exit 1), so a zero delay
+# omits the flag (wtype's own default: no inter-key sleep). A failed wtype
+# dies loudly: under bare `set -e` it exited silently and typed nothing.
 emit_text() {
-  printf '%s' "$1" | wtype -d 12 -
+  local -a delay=()
+  [[ "$QP_CHAR_DELAY" =~ ^0+$ ]] || delay=(-d "$QP_CHAR_DELAY")
+  printf '%s' "$1" | wtype "${delay[@]}" - || die "wtype failed typing a word (exit $?)"
 }
 
 # Spaces: discrete named-key press+release with no dwell — same reasoning
@@ -77,7 +95,7 @@ emit_text() {
 # in the TUI, not in the display server, so the space dance survives the
 # Wayland port unchanged.
 emit_space() {
-  wtype -k space
+  wtype -k space || die "wtype failed typing a space (exit $?)"
 }
 
 inject_doctor() {
@@ -94,6 +112,8 @@ inject_doctor() {
   fi
   echo "WAYLAND_DISPLAY: ${WAYLAND_DISPLAY:-(unset — wtype will not work)}"
   echo "Mod settle:  ${QP_MOD_SETTLE}s (I3_QUICKPHRASE_MOD_SETTLE)"
+  echo "Space settle: ${I3_QUICKPHRASE_SPACE_SETTLE:-${QP_DEFAULT_SPACE_SETTLE}}s (I3_QUICKPHRASE_SPACE_SETTLE)"
+  echo "Char delay:  ${QP_CHAR_DELAY}ms (I3_QUICKPHRASE_CHAR_DELAY)"
   local cls
   cls="$(_qp_wl_active_class || true)"
   echo "Active class: ${cls:-unknown}"

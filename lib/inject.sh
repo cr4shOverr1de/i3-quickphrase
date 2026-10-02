@@ -18,6 +18,11 @@ INJECT_BACKEND="x11"
 # Captured by inject_preflight; every emit_* call targets this id.
 QP_ACTIVE_ID=""
 
+# X11-scoped settle default — the hard-won v0.1.6 value (see the tuning
+# history in bin). The Wayland backend carries its own measured default;
+# this pin means Wayland retuning never re-litigates X11 timing.
+QP_DEFAULT_SPACE_SETTLE="0.1"
+
 inject_preflight() {
   if ! command -v xdotool >/dev/null 2>&1; then
     die "xdotool is not installed"

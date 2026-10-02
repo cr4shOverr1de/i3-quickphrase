@@ -5,6 +5,45 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] — 2026-10-02
+
+### Fixed
+- **Wayland: `wtype -d 0` silently killed every phrase.** The Wayland
+  speed retune set a 0 ms per-key delay, and wtype 0.4 rejects
+  `-d 0` ("Invalid sleep time", exit 1). Under `set -euo pipefail`
+  the script exited on the first word, so it typed nothing and showed
+  no error. `emit_text` now omits `-d` when the delay is zero (wtype's
+  default is no inter-key sleep) and passes `-d N` otherwise.
+- **Injection failures are loud.** The Wayland `emit_text` and
+  `emit_space` now call `die` when wtype fails, so the error reaches
+  stderr and a desktop notification. Before, `set -e` exited without
+  either, and a compositor bind has no terminal to show stderr on.
+
+### Changed
+- **Wayland defaults retuned and measured: space settle `0` (was
+  0.1 s), no per-key delay (was 12 ms).** Both phrases were typed into
+  a raw-mode terminal witness and byte-compared: 6/6 runs intact at
+  ~0.73–0.79 s per phrase, of which 0.25 s is
+  `I3_QUICKPHRASE_MOD_SETTLE`. The v0.2.0 timing (0.1 s / 12 ms) takes
+  ~2.8–3.0 s. Both phrases were then confirmed by physical keypress
+  into Claude Code's prompt.
+- Settle and delay defaults are backend-scoped: `bin` resolves env
+  `I3_QUICKPHRASE_SPACE_SETTLE`, then the injector's
+  `QP_DEFAULT_SPACE_SETTLE`, then 0.1. X11 pins its proven 0.1 s and
+  12 ms; only Wayland was retuned.
+- New env var `I3_QUICKPHRASE_CHAR_DELAY` (Wayland, integer ms,
+  default 0 = none), validated as numeric. `doctor` reports it
+  alongside both settle values.
+- `phrases/clarify.txt`: back to "youre" (77 → 76 bytes). That is
+  the maintainer's exact phrase; v0.2.0's apostrophe "restoration" was
+  a misread.
+
+### Notes
+- If Claude Code's voice-mode detector drops spaces on your setup,
+  slow down in steps: `I3_QUICKPHRASE_SPACE_SETTLE=0.05` with
+  `I3_QUICKPHRASE_CHAR_DELAY=6`, then `0.1` with `12` (the v0.2.0
+  timing).
+
 ## [0.2.0] — 2026-07-06
 
 ### Added

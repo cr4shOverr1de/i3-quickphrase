@@ -6,7 +6,7 @@
 
 set -euo pipefail
 
-VERSION="0.2.0"
+VERSION="0.2.1"
 PROG="i3-quickphrase"
 
 # Resolve repo root via the symlink target so this works whether the user
@@ -29,9 +29,12 @@ LOCK_DIR="${XDG_RUNTIME_DIR:-/tmp}/i3-quickphrase"
 # 30 ms key-repeat rate, just past the detector's sensitivity window.
 # If you see the rainbow cursor / dropped spaces on your setup, bump
 # via the env var (try 0.15 then 0.2) before opening an issue.
-# v0.2.0: the same default drives the Wayland backend — the detector
+# v0.2.0: the same emission loop drives the Wayland backend — the detector
 # lives in Claude Code's TUI, not in the display server.
-SPACE_SETTLE="${I3_QUICKPHRASE_SPACE_SETTLE:-0.1}"
+# v0.2.1: resolution moved below source_injector so each backend supplies
+# its own measured default (QP_DEFAULT_SPACE_SETTLE): X11 pins the proven
+# 0.1; Wayland carries the ladder-measured value. Precedence:
+#   env I3_QUICKPHRASE_SPACE_SETTLE > injector default > 0.1
 
 # Source the validator
 # shellcheck source=../lib/validate.sh
@@ -99,7 +102,8 @@ Environment:
                                    Default: '*' (allow any). Example: 'kitty,Firefox'.
                                    (Wayland classes are app_ids; they can differ
                                    from X11 WM_CLASS for the same app.)
-  I3_QUICKPHRASE_SPACE_SETTLE      Inter-space settle seconds (default 0.1).
+  I3_QUICKPHRASE_SPACE_SETTLE      Inter-space settle seconds (default: X11 0.1, Wayland 0).
+  I3_QUICKPHRASE_CHAR_DELAY        Wayland-only per-key delay, integer ms (default 0 = none).
   I3_QUICKPHRASE_MOD_SETTLE        Wayland-only pre-type settle seconds (default 0.25).
 EOF
 }
@@ -174,6 +178,12 @@ validate_phrase_file "$phrase_file" || die "phrase file failed validation: $phra
 # preflight: dependency check, focus/class capture, allowlist enforcement.
 source_injector
 inject_preflight
+
+# Backend-scoped settle resolution (tuning history + precedence above).
+SPACE_SETTLE="${I3_QUICKPHRASE_SPACE_SETTLE:-${QP_DEFAULT_SPACE_SETTLE:-0.1}}"
+if ! [[ "$SPACE_SETTLE" =~ ^[0-9]*\.?[0-9]+$ ]]; then
+  die "invalid I3_QUICKPHRASE_SPACE_SETTLE: $SPACE_SETTLE (seconds, e.g. 0.1)"
+fi
 
 # Single-shot guard via flock (prevents key-repeat double-fire)
 mkdir -p "$LOCK_DIR"
