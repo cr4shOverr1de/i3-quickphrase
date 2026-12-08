@@ -4,9 +4,10 @@
 # to type fixed phrases into the focused window
 # https://github.com/cr4shOverr1de/i3-quickphrase
 
+# shellcheck source-path=SCRIPTDIR
 set -euo pipefail
 
-VERSION="0.2.1"
+VERSION="0.3.0"
 PROG="i3-quickphrase"
 
 # Resolve repo root via the symlink target so this works whether the user
@@ -16,10 +17,14 @@ REPO_ROOT="$(cd "$(dirname "$SCRIPT_PATH")/.." && pwd)"
 PHRASES_DIR="$REPO_ROOT/phrases"
 LIB_DIR="$REPO_ROOT/lib"
 LOCK_DIR="${XDG_RUNTIME_DIR:-/tmp}/i3-quickphrase"
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/i3-quickphrase"
+LOG_FILE="$STATE_DIR/log"
+LOG_MAX_BYTES=262144
 
-# Inter-space settle time (seconds). See the injection block below for
-# the full rationale. Override at runtime via the environment variable
-# I3_QUICKPHRASE_SPACE_SETTLE (e.g. "0.2" for 200 ms, "0" to disable).
+# Inter-space settle time (seconds). See the emission notes in
+# lib/inject.sh (X11) and lib/inject-wayland.sh (Wayland). Override at
+# runtime via the environment variable I3_QUICKPHRASE_SPACE_SETTLE
+# (e.g. "0.2" for 200 ms, "0" to disable).
 #
 # Tuning history:
 #   v0.1.4: default 0.05 s (50 ms)  — still tripped the detector.
@@ -29,12 +34,12 @@ LOCK_DIR="${XDG_RUNTIME_DIR:-/tmp}/i3-quickphrase"
 # 30 ms key-repeat rate, just past the detector's sensitivity window.
 # If you see the rainbow cursor / dropped spaces on your setup, bump
 # via the env var (try 0.15 then 0.2) before opening an issue.
-# v0.2.0: the same emission loop drives the Wayland backend — the detector
-# lives in Claude Code's TUI, not in the display server.
 # v0.2.1: resolution moved below source_injector so each backend supplies
 # its own measured default (QP_DEFAULT_SPACE_SETTLE): X11 pins the proven
 # 0.1; Wayland carries the ladder-measured value. Precedence:
 #   env I3_QUICKPHRASE_SPACE_SETTLE > injector default > 0.1
+# v0.3.0: on Wayland a non-zero settle becomes wtype's own `-s` inside
+# the single wtype process (see lib/inject-wayland.sh).
 
 # Source the validator
 # shellcheck source=../lib/validate.sh
@@ -45,13 +50,111 @@ else
   exit 1
 fi
 
-err()  { echo "$PROG: $*" >&2; }
+# ---- run state (v0.3.0) ----
+# QP_LOCK_FD: the single-shot lock's fd while this run holds it.
+# QP_LOGGING: 1 once a phrase run starts (help/version/doctor never log).
+# QP_PATH / QP_DETAIL: which route the injector took, for the log line.
+QP_LOCK_FD=""
+QP_LOGGING=0
+QP_PATH="-"
+QP_DETAIL=""
+QP_PHRASE_NAME="-"
+QP_T0="${EPOCHREALTIME:-}"
+
+err() { echo "$PROG: $*" >&2; }
+
+# Run an external command WITHOUT the lock fd. Every child that could
+# outlive a moment (wtype, kitten, sleep, notify-send, xdotool) goes
+# through here: a child that inherits the fd keeps the lock held after
+# this script is gone, and every later press then finds it busy.
+qp_run() {
+  if [[ -n "$QP_LOCK_FD" ]]; then
+    "$@" {QP_LOCK_FD}>&-
+  else
+    "$@"
+  fi
+}
+
+# Run an injector command through qp_run, bounded by `timeout <secs>`,
+# stdout dropped, stderr (first 300 chars) kept in QP_ERR for the log and
+# the toast. The command is a direct child (no capturing subshell holds
+# the lock fd while it runs). Returns the command's exit status (124 or
+# 137 when the timeout stopped it).
+QP_ERR=""
+qp_exec() {
+  local secs="$1" errfile="$LOCK_DIR/$QP_PHRASE_NAME.stderr" rc=0
+  shift
+  QP_ERR=""
+  qp_run timeout -k 1 "$secs" "$@" >/dev/null 2>"$errfile" || rc=$?
+  if [[ -s "$errfile" ]]; then
+    IFS= read -r -d '' -n 300 QP_ERR <"$errfile" || true
+    QP_ERR="${QP_ERR//$'\n'/ }"
+  fi
+  return "$rc"
+}
+
+# Exact match of a window class against a comma-separated allowlist, in
+# bash (no grep pipeline whose exit status pipefail could garble).
+qp_class_allowed() {
+  local cls="$1" entry
+  local -a entries
+  IFS=',' read -r -a entries <<<"$2"
+  for entry in "${entries[@]}"; do
+    [[ "$entry" == "$cls" ]] && return 0
+  done
+  return 1
+}
+
+# Release the single-shot lock (closing our fd drops the flock).
+qp_unlock() {
+  if [[ -n "$QP_LOCK_FD" ]]; then
+    exec {QP_LOCK_FD}>&-
+    QP_LOCK_FD=""
+  fi
+}
+
+# Desktop toast. Bounded by timeout so a wedged notification daemon can
+# never stall the run; called only after the lock is released.
+qp_notify() {
+  command -v notify-send >/dev/null 2>&1 || return 0
+  qp_run timeout -k 1 3 notify-send -a "$PROG" "$1" "$2" >/dev/null 2>&1 || true
+}
+
+# One line per phrase run in $LOG_FILE: time, pid, phrase NAME (never its
+# text), route, result, elapsed ms. Best effort: logging never fails a
+# run. Rotates to log.1 past LOG_MAX_BYTES.
+qp_log() {
+  [[ "$QP_LOGGING" == 1 ]] || return 0
+  local result="$1" msg="${2:-}" ts ms="-" now size
+  printf -v ts '%(%Y-%m-%dT%H:%M:%S%z)T' -1
+  if [[ -n "$QP_T0" && -n "${EPOCHREALTIME:-}" ]]; then
+    now="${EPOCHREALTIME/[.,]/}"
+    ms=$(( (10#$now - 10#${QP_T0/[.,]/}) / 1000 ))
+  fi
+  local line="$ts ${PROG}[$$] v$VERSION phrase=$QP_PHRASE_NAME path=$QP_PATH"
+  [[ -z "$QP_DETAIL" ]] || line+=" $QP_DETAIL"
+  line+=" result=$result ms=$ms"
+  if [[ -n "$msg" ]]; then
+    msg="${msg//$'\n'/ }"
+    line+=" msg=\"${msg//\"/\'}\""
+  fi
+  {
+    [[ -d "$STATE_DIR" ]] || mkdir -p "$STATE_DIR"
+    if [[ -f "$LOG_FILE" ]]; then
+      size="$(stat -c %s "$LOG_FILE" 2>/dev/null || echo 0)"
+      if (( size > LOG_MAX_BYTES )); then
+        mv -f "$LOG_FILE" "$LOG_FILE.1"
+      fi
+    fi
+    printf '%s\n' "$line" >>"$LOG_FILE"
+  } 2>/dev/null || true
+}
 
 die() {
   err "$1"
-  if command -v notify-send >/dev/null 2>&1; then
-    notify-send -a "$PROG" "$PROG error" "$1" >/dev/null 2>&1 || true
-  fi
+  qp_unlock
+  qp_log error "$1"
+  qp_notify "$PROG error" "$1"
   exit 1
 }
 
@@ -87,8 +190,12 @@ Usage:
   $PROG --help            Print this message
 
 Phrases live in: $PHRASES_DIR
+Run log:         $LOG_FILE
 
-Backend (auto-selected): WAYLAND_DISPLAY -> wtype | DISPLAY -> xdotool
+Backend (auto-selected):
+  WAYLAND_DISPLAY -> focused kitty: kitten @ send-text (no virtual keyboard)
+                     any other window: one wtype process per phrase
+  DISPLAY         -> xdotool
 
 Add a phrase:
   printf 'Your phrase ' > $PHRASES_DIR/yourname.txt
@@ -104,7 +211,10 @@ Environment:
                                    from X11 WM_CLASS for the same app.)
   I3_QUICKPHRASE_SPACE_SETTLE      Inter-space settle seconds (default: X11 0.1, Wayland 0).
   I3_QUICKPHRASE_CHAR_DELAY        Wayland-only per-key delay, integer ms (default 0 = none).
-  I3_QUICKPHRASE_MOD_SETTLE        Wayland-only pre-type settle seconds (default 0.25).
+  I3_QUICKPHRASE_MOD_SETTLE        Wayland wtype route: pre-type settle seconds (default 0.25).
+  I3_QUICKPHRASE_KITTY_SOCKET      Wayland: kitty remote-control address, {pid} = the
+                                   focused kitty's pid (default unix:/tmp/kitty-{pid});
+                                   'off' sends every window through wtype.
 EOF
 }
 
@@ -113,9 +223,10 @@ doctor() {
   echo "Repo:        $REPO_ROOT"
   echo "Phrases dir: $PHRASES_DIR"
   echo "Lock dir:    $LOCK_DIR"
+  echo "Run log:     $LOG_FILE"
   echo
   echo "Shared dependencies:"
-  for cmd in notify-send flock stat; do
+  for cmd in notify-send flock stat timeout; do
     if command -v "$cmd" >/dev/null 2>&1; then
       echo "  [ok]      $cmd: $(command -v "$cmd")"
     else
@@ -168,14 +279,23 @@ esac
 
 # ---- main: type a phrase ----
 phrase_name="$1"
+QP_LOGGING=1
 
-validate_phrase_name "$phrase_name" || die "invalid phrase name: $phrase_name"
+# The log names the phrase only once the name has passed validation.
+validate_phrase_name "$phrase_name" || die "invalid phrase name"
+QP_PHRASE_NAME="$phrase_name"
 
 phrase_file="$PHRASES_DIR/$phrase_name.txt"
 validate_phrase_file "$phrase_file" || die "phrase file failed validation: $phrase_file"
 
-# Select the injection backend (X11/xdotool or Wayland/wtype) and run its
-# preflight: dependency check, focus/class capture, allowlist enforcement.
+# Command substitution drops trailing newlines, so a phrase never ends in
+# an Enter: this tool never submits anything.
+phrase="$(<"$phrase_file")"
+[[ -n "$phrase" ]] || die "phrase file is empty: $phrase_file"
+
+# Select the injection backend (X11/xdotool or Wayland) and run its
+# preflight: dependency check, focus/class capture, allowlist enforcement,
+# and (Wayland) the route for the focused window.
 source_injector
 inject_preflight
 
@@ -185,80 +305,24 @@ if ! [[ "$SPACE_SETTLE" =~ ^[0-9]*\.?[0-9]+$ ]]; then
   die "invalid I3_QUICKPHRASE_SPACE_SETTLE: $SPACE_SETTLE (seconds, e.g. 0.1)"
 fi
 
-# Single-shot guard via flock (prevents key-repeat double-fire)
+# Single-shot guard via flock (prevents key-repeat or a double press from
+# typing twice). v0.3.0: only this script holds the fd (children run
+# through qp_run without it), and a busy lock is reported, not swallowed.
 mkdir -p "$LOCK_DIR"
-exec 9>"$LOCK_DIR/$phrase_name.lock"
-if ! flock -n 9; then
-  # Another invocation is in flight — exit silently to avoid duplicate typing
+exec {QP_LOCK_FD}>"$LOCK_DIR/$phrase_name.lock"
+if ! flock -n "$QP_LOCK_FD"; then
+  # Our own fd is a separate open file: closing it leaves the holder's
+  # lock alone.
+  qp_unlock
+  qp_log busy
+  qp_notify "$PROG: '$phrase_name' skipped" \
+    "A previous run still holds $LOCK_DIR/$phrase_name.lock. Nothing was typed."
   exit 0
 fi
 
-# Backend-specific mitigation for the held-modifier race: the X11 injector
-# keyups every modifier explicitly (xdotool#43 rationale in lib/inject.sh);
-# the Wayland injector — which cannot keyup a physically held key — settles
-# I3_QUICKPHRASE_MOD_SETTLE seconds instead.
-inject_prepare
+# Hand the phrase to the selected backend. It sets QP_PATH/QP_DETAIL for
+# the log and calls die (log + toast) on any failure.
+inject_phrase "$phrase" "$SPACE_SETTLE"
 
-# Inject the phrase through the selected backend's emit primitives
-# (v0.2.0: lib/inject.sh = xdotool, window-pinned to the captured id;
-# lib/inject-wayland.sh = wtype). The loop below is backend-agnostic and
-# the space-dance timing applies unchanged on both backends, because the
-# detector lives in Claude Code's TUI, not in the display server.
-#
-# v0.1.3 split emission into two paths: non-space runs through
-# `xdotool type` (12 ms/char) and each space through
-# `xdotool key --delay 0 space`. This was to defeat Claude Code's
-# push-to-talk voice mode, which retroactively removes the 1-2 most
-# recent spaces from its prompt buffer when it detects a "held space."
-# `xdotool type` holds each synthetic KeyPress open for several
-# milliseconds (xdotool v3.20160805.1's chardelay floor plus X11
-# XSync + XkbLockGroup + XFlush roundtrip); `xdotool key` emits
-# KeyPress and KeyRelease back-to-back through a single XTEST call
-# pair with no intra-pair sleep, so the press-release dwell drops to
-# sub-millisecond.
-#
-# v0.1.4 added a post-space settle sleep of $SPACE_SETTLE seconds to
-# the emission loop. The failure mode is not the press-release dwell
-# (already tightest possible with xdotool) — it is the gap between
-# adjacent SPACE EVENTS. For a single-character word typed at
-# --delay 12 plus xdotool process-startup overhead, consecutive
-# spaces arrive about 25 ms apart, which is inside X11's default
-# 30 ms key-repeat window and looks like a held key to Claude Code's
-# repeat-based detector.
-#
-# v0.1.5 raised the default settle from 0.05 s to 0.15 s after 50 ms
-# proved too tight (inter-space gap of ~75 ms was still inside the
-# detector's window). v0.1.6 trims the default to 0.1 s (100 ms) —
-# verified sufficient in practice and ~650 ms faster per phrase than
-# 0.15. Worst-case inter-space gap at 100 ms: ~125 ms. Tune further
-# via the I3_QUICKPHRASE_SPACE_SETTLE env var.
-#
-# Per-run `--file -` (stdin) keeps the byte-literal, no-argv-leak
-# invariant from v0.1.0 for every word. The character loop preserves
-# leading spaces, trailing spaces, and back-to-back spaces exactly
-# (`awk RS=" "` drops the trailing empty field on some awks, so a
-# pure-bash loop is used instead).
-#
-# Refs:
-#   https://github.com/anthropics/claude-code/issues/37932
-#   https://github.com/jordansissel/xdotool/blob/v3.20160805.1/xdo.c#L958
-#   https://code.claude.com/docs/en/voice-dictation
-phrase="$(<"$phrase_file")"
-len="${#phrase}"
-buffer=""
-for (( i=0; i<len; i++ )); do
-  ch="${phrase:$i:1}"
-  if [[ "$ch" == " " ]]; then
-    if [[ -n "$buffer" ]]; then
-      emit_text "$buffer"
-      buffer=""
-    fi
-    emit_space
-    sleep "$SPACE_SETTLE"
-  else
-    buffer+="$ch"
-  fi
-done
-if [[ -n "$buffer" ]]; then
-  emit_text "$buffer"
-fi
+qp_unlock
+qp_log ok

@@ -63,7 +63,7 @@ fi
 
 echo "==> Checking optional dependencies"
 if [[ "$SESSION" == "wayland" ]]; then
-  optional=(hyprctl notify-send flock)
+  optional=(hyprctl kitten notify-send flock timeout)
 else
   optional=(xprop notify-send flock)
 fi

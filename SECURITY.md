@@ -62,6 +62,13 @@ This prevents:
 - Shell metacharacter injection if a future contributor adds command
   substitution
 
+The Wayland routes keep this: `wtype -` and `kitten @ send-text --stdin`
+both read the phrase from stdin (`--stdin` also skips kitten's escape
+processing). One opt-in exception: a non-zero
+`I3_QUICKPHRASE_SPACE_SETTLE` on the wtype route. wtype takes stdin text
+only once per process, so in that mode the words travel as arguments
+(see "Wayland differences").
+
 ### Captured window ID + `--window <id>` (X11 backend)
 The active window ID is captured at script start and passed explicitly to
 `xdotool --window`. If the user Alt+Tabs to a different window between
@@ -71,7 +78,10 @@ window — defeating the focus-drift race.
 ### `flock` single-shot guard
 A non-blocking `flock` on `$XDG_RUNTIME_DIR/i3-quickphrase/<name>.lock`
 prevents key-repeat or rapid double-press from firing the phrase multiple
-times.
+times. Since v0.3.0, only the script holds the lock's file descriptor.
+Children (wtype, kitten, sleep, notify-send, xdotool) run without it, so
+a child that outlives the run cannot keep later presses locked out. A
+press that finds the lock busy shows a toast and logs `result=busy`.
 
 ### `bindsym --release` + explicit `keyup` of all modifiers (X11 backend)
 Defeats the i3 mod-key release race documented in
@@ -132,6 +142,45 @@ syntax: `bindr`), and the injector sleeps `I3_QUICKPHRASE_MOD_SETTLE`
 seconds (default 0.25) before the first character so a still-held Alt
 clears.
 
+## Wayland routes (v0.3.0)
+
+The Wayland backend picks a route per run from the focused window.
+
+### kitty route
+The focused window's class is `kitty`, and kitty's remote-control socket
+exists at the address in `I3_QUICKPHRASE_KITTY_SOCKET` (default
+`unix:/tmp/kitty-{pid}`; `{pid}` is the focused window's pid as the
+compositor reports it). The phrase then goes to that kitty with
+`kitten @ send-text --match state:focused --bracketed-paste=disable
+--stdin`.
+- **No virtual keyboard.** No key events and no keymap change, so the
+  held-modifier race does not exist on this route (no settle wait).
+- **Pinned to the kitty process.** The text goes to the kitty that owned
+  the focused window at fire time, through that kitty's own socket. If
+  focus moves to another app a moment later, the text still lands in
+  that kitty, not in the other app.
+- **Socket checks before sending.** The path must be a socket owned by
+  you (`[[ -S ]]` and `[[ -O ]]`): a socket another user planted in
+  `/tmp` is never used. Abstract (`unix:@…`) and TCP addresses can't be
+  checked this way and are used as given.
+- **Trust.** This route only uses remote control you already turned on
+  (`allow_remote_control` and `listen_on` in kitty.conf). Any process
+  running as you can already drive kitty through that socket; the tool
+  does not widen that. With a remote-control password, kitten reads
+  `KITTY_RC_PASSWORD` from the environment.
+- **No silent fallback.** If kitten fails or times out, the run is
+  reported and nothing is retried through wtype. A timed-out kitten may
+  already have delivered the text.
+
+### wtype route (every other window)
+One wtype process per phrase, with the phrase on stdin (`wtype -`). The
+two downgrades above (no window pinning, no modifier keyup) apply to
+this route only. With a non-zero `I3_QUICKPHRASE_SPACE_SETTLE`, the words
+are passed as arguments so wtype can sleep between them. They are then
+visible in the process list while wtype runs (about a second), and a
+leading `-` in a word is typed as the `minus` key so the word can never
+become a wtype option.
+
 ## Known Limitations
 
 - **Window-class allowlist disabled by default.** v0.1.0 ships with
@@ -143,9 +192,10 @@ clears.
   payloads but is not a substitute for code review.
 - **No defense against an attacker with arbitrary code execution on your
   machine.** This is out of scope.
-- **Wayland: no window pinning.** See "Wayland differences (v0.2.0)"
-  above — the focus-drift race is only partially mitigated there; the
-  fire-time allowlist is the remaining control.
+- **Wayland wtype route: no window pinning.** See "Wayland differences
+  (v0.2.0)" above — the focus-drift race is only partially mitigated
+  there; the fire-time allowlist is the remaining control. The kitty
+  route is pinned to the focused kitty process.
 
 ## Reporting Vulnerabilities
 

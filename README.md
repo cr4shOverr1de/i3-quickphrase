@@ -44,13 +44,44 @@ hyprctl reload     # Hyprland
 
 That's it. Press Alt+R, your new phrase types itself.
 
+## How it types (Wayland)
+
+On a Wayland session the focused window picks the route, run by run:
+
+- **kitty**: the phrase goes in through kitty's remote control, `kitten @ send-text`, to the kitty that has focus. No virtual keyboard and no key events: kitty writes the bytes straight to the window. This needs remote control on a socket in `kitty.conf`:
+
+  ```conf
+  allow_remote_control socket-only
+  listen_on unix:/tmp/kitty
+  ```
+
+  kitty appends its pid (`/tmp/kitty-<pid>`), and that is the address the script looks for. Running another `listen_on`? Set `I3_QUICKPHRASE_KITTY_SOCKET` to it, with `{pid}` where the pid goes, or to `off` to send kitty through wtype. With a remote-control password, export `KITTY_RC_PASSWORD` in the environment your compositor runs binds with.
+- **every other window**: one `wtype` process types the whole phrase.
+
+Each run writes one line to `~/.local/state/i3-quickphrase/log`: the route, why a kitty window went to wtype if it did, the result, and how long it took. The line holds the phrase's name, never its text.
+
 ## Diagnostics
 
 ```sh
 i3-quickphrase doctor
 ```
 
-Reports: shared + backend dependencies, phrase files (with size and validation status), the auto-selected backend (`WAYLAND_DISPLAY` → wtype, `DISPLAY` → xdotool), active window class, and current allowlist.
+Reports: shared + backend dependencies, phrase files (with size and validation status), the auto-selected backend (`WAYLAND_DISPLAY` → kitty route or wtype, `DISPLAY` → xdotool), the active window's class, the route it would get right now, and the current allowlist.
+
+## Troubleshooting
+
+- **Nothing typed, no toast**: check the run log (`~/.local/state/i3-quickphrase/log`). No new line means the bind never fired.
+- **"skipped: a previous run still holds …"**: a run is still going (or a double press). Press again in a moment.
+- **A kitty window got wtype instead of the kitty route**: the log line's `reason=` says why (`kitty-socket-missing:…`, `kitten-missing`, `kitty-route-off`).
+- **wtype errors on `-d 0`**: wtype 0.4 rejects a zero delay. Leave `I3_QUICKPHRASE_CHAR_DELAY` at 0 and the flag is left off.
+
+## Tests
+
+```sh
+tests/run.sh -v
+```
+
+Offline: fake `hyprctl`, `kitten`, `wtype`, `xdotool`, `notify-send` and `sleep` stand in for the real ones, so nothing is typed anywhere. `tests/live-scratch-test.sh` is the live counterpart, for a person at a Hyprland desktop. It types into scratch windows it opens itself (see its header).
 
 ## Window-class allowlist (optional)
 
@@ -73,9 +104,9 @@ On Wayland the check runs at fire time via `hyprctl` against the focused window'
 
 **Wayland + Hyprland (since v0.2.0):**
 - Required: `wtype` (daemon-free virtual-keyboard injector; wlroots-lineage compositors)
-- Recommended: `hyprctl` (class allowlist — ships with Hyprland), `notify-send`, `flock`
+- Recommended: `hyprctl` (class allowlist and the kitty route — ships with Hyprland), `kitten` (ships with kitty; the kitty route), `notify-send`, `flock`, `timeout`
 - Arch: `sudo pacman -S wtype` · Debian/Ubuntu: `sudo apt install wtype`
-- Caveats vs X11: no window pinning (keys follow focus; the allowlist is checked at fire time) and no modifier keyup (binds must fire on release; the script settles `I3_QUICKPHRASE_MOD_SETTLE`, default 0.25 s). Details in `SECURITY.md`.
+- Caveats vs X11, wtype route only: no window pinning (keys follow focus; the allowlist is checked at fire time) and no modifier keyup (binds must fire on release; the script settles `I3_QUICKPHRASE_MOD_SETTLE`, default 0.25 s). The kitty route has neither caveat. Details in `SECURITY.md`.
 
 ## Uninstall
 
@@ -97,8 +128,8 @@ Phrase files are typed as keystrokes into your focused window — **treat them a
 - Phrase files must be owned by you
 - Phrase content must be printable ASCII + TAB + LF only (rejects ANSI escape injection, OSC 52 clipboard exfil, Trojan Source bidi controls, zero-width characters)
 - Install/uninstall scripts refuse to run as root
-- Single-shot `flock` prevents key-repeat double-fire
-- X11: window ID captured at script start and passed to `xdotool --window <id>`, defeating focus-drift races. Wayland has no equivalent — the class allowlist is checked at fire time instead (see `SECURITY.md`)
+- Single-shot `flock` prevents key-repeat double-fire; only the script holds it (children never inherit it), and a busy lock shows a toast
+- X11: window ID captured at script start and passed to `xdotool --window <id>`, defeating focus-drift races. Wayland: the kitty route sends to the kitty that had focus at fire time, through its own socket (checked to be a socket you own); the wtype route has no equivalent, so the class allowlist is checked at fire time instead (see `SECURITY.md`)
 - Release-triggered binds + explicit modifier keyup (X11) / a pre-type settle (Wayland) defeat the mod-key release race so nothing types while Alt is still held (`--clearmodifiers` is deliberately not used — xdotool#43)
 - Optional `I3_QUICKPHRASE_ALLOWED_CLASSES` env var restricts which window classes can receive a phrase
 
@@ -106,7 +137,7 @@ See [`SECURITY.md`](SECURITY.md) for the full threat model.
 
 ## Roadmap
 
-See [`DESIGN.md`](DESIGN.md). v0.2.0 shipped the Wayland backend (originally slotted v0.3.0 — machine migrations don't wait for roadmaps). The full stateful CLI (`qp add | list | edit | remove | test`) moves to v0.3.0.
+See [`DESIGN.md`](DESIGN.md). v0.2.0 shipped the Wayland backend (originally slotted v0.3.0 — machine migrations don't wait for roadmaps). v0.3.0 added the kitty route and one-process wtype. The full stateful CLI (`qp add | list | edit | remove | test`) moves to v0.4.0.
 
 ## License
 
