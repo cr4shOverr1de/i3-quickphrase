@@ -23,7 +23,17 @@ jobs:
             lib/inject.sh \
             lib/inject-wayland.sh \
             install.sh \
-            uninstall.sh
+            uninstall.sh \
+            tests/run.sh \
+            tests/live-scratch-test.sh
+
+  offline-tests:
+    name: offline tests (fake hyprctl/kitten/wtype on PATH)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run tests/run.sh
+        run: bash tests/run.sh -v
 
   phrase-content-allowlist:
     name: phrase content allowlist
@@ -55,7 +65,7 @@ jobs:
       - name: Scan for bidi control characters
         run: |
           if rg -lP '[\x{202a}-\x{202e}\x{2066}-\x{2069}\x{200b}-\x{200f}]' \
-                phrases/ bin/ lib/ install.sh uninstall.sh 2>/dev/null; then
+                phrases/ bin/ lib/ tests/ install.sh uninstall.sh 2>/dev/null; then
             echo "::error::bidi/zero-width control characters detected (CVE-2021-42574)"
             exit 1
           fi

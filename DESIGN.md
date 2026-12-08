@@ -48,7 +48,31 @@ Two protocol-forced downgrades vs X11, documented in SECURITY.md
 allowlist instead) and no synthetic modifier keyup (release-binds +
 `I3_QUICKPHRASE_MOD_SETTLE`, default 0.25 s, instead).
 
-## v0.3.0 (planned) — Full stateful CLI (the Designer's vision)
+## v0.3.0 (shipped 2026-12-08) — kitty route, one wtype per phrase
+
+The v0.2.x Wayland backend started one wtype per word and one per space:
+about 28 virtual keyboards and over 60 keymap uploads for one phrase. On
+Hyprland 0.57.1 that churn was followed by runs that stopped mid-phrase
+and left the compositor's keyboard state broken. v0.3.0 removes the
+churn in two ways:
+
+- **kitty route.** When the focused window is kitty with remote control
+  on a socket, `kitten @ send-text --stdin` gives kitty the bytes
+  directly. No virtual keyboard at all, and the text is pinned to that
+  kitty process. Raw text, not bracketed paste, so programs see typed
+  input, exactly as with keystrokes.
+- **One wtype per phrase** everywhere else, phrase on stdin. A space in
+  wtype text is the same discrete key press as `-k space`: wtype types
+  both through one function. The v0.1.3 space split was an X11 artifact
+  (`xdotool type`'s longer key dwell).
+
+The single-shot lock no longer leaks into children, a busy lock is
+reported, and every run writes one line to a log file. The injector
+contract shrank to `inject_preflight` / `inject_phrase` /
+`inject_doctor`. Offline tests (`tests/run.sh`) put fakes on a sandboxed
+PATH, so no test can type anywhere.
+
+## v0.4.0 (planned) — Full stateful CLI (the Designer's vision)
 
 A friendly command surface on top of the existing foundation. Backward
 compatible: the manual workflow continues to work.

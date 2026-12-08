@@ -5,6 +5,119 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] — 2026-12-08
+
+### Changed
+- **Wayland, kitty focused: the phrase goes in through kitty remote
+  control, not a virtual keyboard.** When the focused window's class is
+  `kitty` and its remote-control socket exists, the script runs
+  `kitten @ --to unix:/tmp/kitty-<pid> send-text --match state:focused
+  --bracketed-paste=disable --stdin` with the phrase on stdin. kitty
+  writes the bytes to its focused window's pty: no virtual keyboard, no
+  key events, no keymap change, and no `I3_QUICKPHRASE_MOD_SETTLE` wait.
+  The pid is the focused window's, from `hyprctl activewindow -j`. The
+  default address `unix:/tmp/kitty-{pid}` is what kitty makes of both
+  `listen_on unix:/tmp/kitty` and `listen_on unix:/tmp/kitty-{kitty_pid}`.
+  It needs `allow_remote_control` (`socket-only`, `socket` or `yes`) and
+  `listen_on` in kitty.conf; without them, kitty windows get the wtype
+  route, and the log says why.
+  - **Raw text, not bracketed paste.** kitty sends the phrase as the same
+    bytes typing it produces, so every program treats it as typed input,
+    as it always has. With bracketed paste, a program's own paste rules
+    would apply instead. Claude Code, for one, collapses a long or
+    multi-line paste into a `[Pasted text #N]` placeholder.
+  - **No fallback after a kitten failure.** A failed or timed-out
+    `kitten` is reported (toast + log) and never retried through wtype.
+    A kitten that timed out may already have delivered the text, so a
+    retry could type it twice. Every route check (class, pid, socket
+    exists, socket owned by you, kitten installed) happens before
+    anything is sent.
+- **Wayland, every other window: one wtype process per phrase.** Through
+  0.2.1 the Wayland backend started one wtype per word and one per
+  space. For the `clarify` phrase that meant 28 processes and 28 virtual
+  keyboards, with over 60 keymap uploads. On Hyprland 0.57.1 that churn
+  was followed twice in one morning by a run that stopped mid-phrase,
+  and the compositor's keyboard state stayed broken: the notification
+  daemon crashed on every toast, and terminal windows exited as they
+  gained keyboard focus. The exact compositor defect is unknown; this
+  release removes the churn that triggered it. Now one `wtype -` takes
+  the whole phrase on stdin: one virtual keyboard, two keymap uploads.
+  - **Spaces need no separate `-k space` on wtype.** wtype 0.4 types a
+    text character and a `-k` key through the same path (press, 2 ms,
+    release, 2 ms), so a space in the text is the same discrete key
+    press. The separate space key was an X11 fix: `xdotool type` held
+    each key longer than `xdotool key` did.
+  - **`I3_QUICKPHRASE_SPACE_SETTLE` above 0 still works, inside the same
+    process.** wtype accepts stdin text only once, so in this mode the
+    words become text arguments with `-k space -s <ms>` between them.
+    The words are then visible in wtype's argv while it runs, and a
+    leading `-` in a word is typed as `-k minus`, so wtype never parses
+    phrase text as an option.
+  - `I3_QUICKPHRASE_CHAR_DELAY` still maps to `-d N`, placed before the
+    text.
+  - wtype runs under a time budget: 5 s, plus ~10 ms a key, plus every
+    delay and settle. A wtype still running past it is stopped and
+    reported, which frees the lock for the next press.
+
+### Fixed
+- **The single-shot lock leaked into children.** Every child (wtype,
+  sleep, notify-send, xdotool) inherited the lock's file descriptor, so a
+  child that outlived the script kept the lock held, and later presses
+  exited without a word. Children now run without the fd, and only the
+  script itself holds the lock.
+- **A busy lock was silent.** A press that finds the lock held now shows
+  a toast ("skipped: a previous run still holds …") and logs
+  `result=busy`. It still types nothing and exits 0.
+- **Toasts can no longer stall a run.** `notify-send` runs under
+  `timeout 3`, after the lock is released.
+- The window-class allowlist check is now plain bash. The old
+  `echo | tr | grep -q` pipeline could report a match as a miss under
+  `pipefail` if `tr` caught SIGPIPE.
+- X11: an `xdotool` failure now ends the run loudly (toast + log)
+  instead of exiting silently under `set -e`. The commands, their order
+  and the timing are unchanged.
+- `I3_QUICKPHRASE_MOD_SETTLE` is now validated. A bad value used to make
+  `sleep` fail silently.
+- An empty phrase file is now an error with a toast, not a silent no-op.
+
+### Added
+- **Run log**: one line per phrase run in
+  `${XDG_STATE_HOME:-~/.local/state}/i3-quickphrase/log`. Each line has
+  the time, pid, version, phrase name (never its text), route (`kitty`,
+  `wtype` or `xdotool`) and, when a kitty window went to wtype, why. It
+  also records the result (`ok`, `error` or `busy`), the elapsed ms, and
+  the error message. The log rotates to `log.1` past 256 KiB.
+- `I3_QUICKPHRASE_KITTY_SOCKET`: the kitty remote-control address, with
+  `{pid}` replaced by the focused kitty's pid. `off` disables the kitty
+  route.
+- `doctor` now shows kitten, timeout and the kitty socket setting. It
+  also shows the route the focused window would get right now, without
+  sending anything.
+- `tests/run.sh`: offline tests. Fake `hyprctl`, `kitten`, `wtype`,
+  `xdotool`, `notify-send` and `sleep` sit on a sandboxed PATH under
+  `env -i`, so no real desktop tool can be reached. The 24 cases cover:
+  - the exact argv and stdin of both routes, plus the settle, delay and
+    hyphen forms
+  - route fallbacks, and kitten and wtype failures
+  - the busy lock, lock release, and no inherited lock fd
+  - the allowlist, the log (including invalid names), and the X11 sequence
+  CI runs them.
+- `tests/live-scratch-test.sh`: a live test for a person at a Hyprland
+  desktop. It opens scratch kitty windows running `cat` into witness
+  files and checks focus before every run. Each run is byte-compared and
+  followed by a canary toast and a check that the notification daemon's
+  pid is unchanged. The script stops at the first failure. It refuses to
+  run without a terminal.
+
+### Notes
+- An LF inside a phrase arrives as a raw LF byte on the kitty route (a
+  shell runs the line). On the wtype and X11 routes it is typed as
+  Return. Phrases stay single-line by convention, and a trailing newline
+  in a phrase file is never sent.
+- `I3_QUICKPHRASE_SPACE_SETTLE`, `I3_QUICKPHRASE_CHAR_DELAY` and
+  `I3_QUICKPHRASE_MOD_SETTLE` do not apply on the kitty route: kitty
+  receives the whole phrase in one write.
+
 ## [0.2.1] — 2026-10-02
 
 ### Fixed
