@@ -10,7 +10,7 @@
 #     QP-KITTY  class "kitty", remote control on  -> the kitty route is used
 #     QP-WTYPE  class "qp-scratch-wtype"          -> the wtype route is used
 #   Phase 1 (kitty route), then, only if you answer y, phase 2 (wtype
-#   route). Each phase: you get a few seconds to click into the named
+#   route). Each phase: you get up to 60 s to click into the named
 #   window, then hands off. The script fires `bin/i3-quickphrase <phrase>`
 #   from THIS checkout (not ~/.local/bin) N times. Before every run it
 #   checks that the focused window is the scratch window and refuses to
@@ -33,7 +33,7 @@
 # Usage
 #   tests/live-scratch-test.sh [--runs N] [--phrase NAME] [--delay SECONDS]
 #                              [--phase kitty|wtype|both] [--notify-unit UNIT]
-#   Defaults: --runs 20 --phrase clarify --delay 8 --phase both
+#   Defaults: --runs 20 --phrase clarify --delay 60 --phase both (--delay = longest wait for your click)
 #             --notify-unit dunst.service
 #   Run it from a fresh terminal on an otherwise empty workspace.
 
@@ -43,7 +43,7 @@ REPO="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
 QP="$REPO/bin/i3-quickphrase"
 RUNS=20
 PHRASE=clarify
-DELAY=8
+DELAY=60   # longest wait for your click into the named window
 PHASES=both
 NOTIFY_UNIT=dunst.service
 GAP=1.5
@@ -135,15 +135,17 @@ cleanup() {
 }
 trap cleanup EXIT
 
-open_scratch() {  # <class> <title> <witness> -> prints pid
-  local cls="$1" title="$2" wit="$3"
+open_scratch() {  # <class> <title> <witness> <background> <label> -> prints pid
+  local cls="$1" title="$2" wit="$3" bg="$4" label="$5"
   : >"$wit"
-  # shellcheck disable=SC2016  # "$1" is expanded by the inner sh
+  # The label is printed before cat starts, so it never reaches the witness file.
+  # shellcheck disable=SC2016  # "$1" and "$2" are expanded by the inner sh
   kitty --class "$cls" --title "$title" \
     -o allow_remote_control=socket-only \
     -o 'listen_on=unix:/tmp/kitty-{kitty_pid}' \
     -o confirm_os_window_close=0 \
-    sh -c 'stty raw -echo; exec cat >>"$1"' qp-witness "$wit" \
+    -o "background=$bg" -o font_size=18 \
+    sh -c 'printf "\n\n  %s\n\n" "$2"; stty raw -echo; exec cat >>"$1"' qp-witness "$wit" "$label" \
     >/dev/null 2>&1 &
   local pid=$! i
   for (( i = 0; i < 50; i++ )); do
@@ -185,13 +187,19 @@ alive_check() {  # <label>
   done
 }
 
-run_phase() {  # <route> <pid> <witness> <window title>
-  local route="$1" pid="$2" wit="$3" title="$4" n before after waited line rc
+run_phase() {  # <route> <pid> <witness> <window title> <colour>
+  local route="$1" pid="$2" wit="$3" title="$4" colour="$5" n before after waited line rc w=0
   bold "Phase: $route route, $RUNS runs of '$PHRASE' into $title"
-  echo "You have $DELAY s to click into the window titled $title."
+  echo "Click inside the $colour window labelled $title (up to $DELAY s)."
   echo "Then take your hands off the keyboard and mouse until the phase ends."
-  for (( n = DELAY; n > 0; n-- )); do printf '\r  %2d s ' "$n"; sleep 1; done
-  echo
+  until [[ "$(focused_pid || true)" == "$pid" ]]; do
+    (( w >= DELAY * 5 )) && fail "no click on $title within $DELAY s ($(focused_desc)); nothing was fired"
+    (( w % 5 == 0 )) && printf '\r  waiting for your click: %2d s left ' $(( DELAY - w / 5 ))
+    sleep 0.2
+    w=$(( w + 1 ))
+  done
+  printf '\r  got it: hands off now, starting in 2 s            \n'
+  sleep 2
   for (( n = 1; n <= RUNS; n++ )); do
     if [[ "$(focused_pid || true)" != "$pid" ]]; then
       fail "focus is not on $title before run $n ($(focused_desc)); nothing was fired"
@@ -238,12 +246,12 @@ NOTIFY_PID="$(unit_pid)"
   || { echo "$NOTIFY_UNIT is not active (pass --notify-unit for another daemon)" >&2; exit 1; }
 say "$NOTIFY_UNIT MainPID $NOTIFY_PID"
 
-KITTY_PID="$(open_scratch kitty QP-KITTY "$EVID/witness-kitty.bin")"
-WTYPE_PID="$(open_scratch qp-scratch-wtype QP-WTYPE "$EVID/witness-wtype.bin")"
+KITTY_PID="$(open_scratch kitty QP-KITTY "$EVID/witness-kitty.bin" "#1e3a8a" "QP-KITTY (BLUE): phase 1, click inside this window when asked")"
+WTYPE_PID="$(open_scratch qp-scratch-wtype QP-WTYPE "$EVID/witness-wtype.bin" "#7c2d12" "QP-WTYPE (ORANGE): phase 2 only, leave it alone until asked")"
 say "scratch windows: QP-KITTY pid $KITTY_PID, QP-WTYPE pid $WTYPE_PID"
 
 if [[ "$PHASES" == kitty || "$PHASES" == both ]]; then
-  run_phase kitty "$KITTY_PID" "$EVID/witness-kitty.bin" QP-KITTY
+  run_phase kitty "$KITTY_PID" "$EVID/witness-kitty.bin" QP-KITTY blue
 fi
 
 if [[ "$PHASES" == wtype || "$PHASES" == both ]]; then
@@ -252,7 +260,7 @@ if [[ "$PHASES" == wtype || "$PHASES" == both ]]; then
     read -r -p "Run the wtype phase now? [y/N] " answer
     [[ "$answer" == [yY] ]] || { say "wtype phase skipped"; exit 0; }
   fi
-  run_phase wtype "$WTYPE_PID" "$EVID/witness-wtype.bin" QP-WTYPE
+  run_phase wtype "$WTYPE_PID" "$EVID/witness-wtype.bin" QP-WTYPE orange
 fi
 
 bold "All phases passed."
